@@ -6,7 +6,7 @@
 // @include             https://www.waze.com/editor*
 // @include             https://beta.waze.com/*
 // @exclude             https://www.waze.com/*user/*editor/*
-// @version             2.03
+// @version             2.10
 // @grant               GM_xmlhttpRequest
 // @connect             waze.com
 // @downloadURL https://update.greasyfork.org/scripts/3202/WME%20Route%20Checker.user.js
@@ -14,7 +14,7 @@
 // ==/UserScript==
 
 // globals
-var wmerc_version = "2.03";
+var wmerc_version = "2.10";
 
 var AVOID_TOLLS = 1;
 var AVOID_FREEWAYS = 2;
@@ -29,22 +29,13 @@ var route_options = ALLOW_UTURNS; // default
 
 var routeColors = ["#8309e1", "#52BAD9", "#888800"];
 
-var WMERC_lineLayer_route;
-var WMERC_lineLayer_markers;
+const ROUTE_LAYER = "Route Checker Script";
+const MARKER_LAYER = "Route Checker Script Markers";
+let nextMarkerId = 0;
 
 function addRouteCheckerTab(tabPane) {
     tabPane.id = 'route-checker';
-
-    // listen for the new tab become visible, or invisible
-    new IntersectionObserver((entries, observer) => {
-        entries.forEach(entry => {
-            if (entry.intersectionRatio > 0) {
-                fetchRoute();
-            } else {
-                clearRoute();
-            }
-        });
-    }).observe(tabPane.parentElement);
+    const liveMapOnly = /editor.*\.waze\.com$/.test(location.hostname);
 
     // add routing options
     var routeOptions = document.createElement('div');
@@ -58,14 +49,22 @@ function addRouteCheckerTab(tabPane) {
     var lang = I18n.translations[I18n.locale];
     roadTypes = I18n.t("segment.road_types");
 
-    if (location.hostname.match(/editor.*.waze.com/)) {
-        var coords1 = getCoords(W.selectionManager.getSelectedWMEFeatures()[0]);
-        var coords2 = getCoords(W.selectionManager.getSelectedWMEFeatures()[1]);
-        var url = getLivemap() +
-            `&from_lon=${coords1.lon}&from_lat=${coords1.lat}` +
-            `&to_lon=${coords2.lon}&to_lat=${coords2.lat}`;
+    if (liveMapOnly) {
+        const updateLiveMapLink = () => {
+            const selected = getSelectedSegments();
+            if (selected.length !== 2) {
+                routeOptions.textContent = 'Select two segments to show routes in LiveMap.';
+                return;
+            }
 
-        routeOptions.innerHTML = '<p><b><a href="' + url + '" title="Opens in new tab" target="LiveMap" style="color:#8309e1">Show routes in LiveMap</a> &raquo;</b></p>';
+            const [from, to] = selected.map(getCoords);
+            const url = getLivemap() +
+                `&from_lon=${from.lon}&from_lat=${from.lat}` +
+                `&to_lon=${to.lon}&to_lat=${to.lat}`;
+            routeOptions.innerHTML = '<p><b><a href="' + url + '" title="Opens in new tab" target="LiveMap" style="color:#8309e1">Show routes in LiveMap</a> &raquo;</b></p>';
+        };
+        wmeSDK.Events.on({ eventName: 'wme-selection-changed', eventHandler: updateLiveMapLink });
+        updateLiveMapLink();
     } else {
         routeOptions.innerHTML = `<b><a href="#" id="goroutes" title="WME Route Checker v${wmerc_version}">` +
             '<wz-button style="margin-top: 5px; margin-bottom: 5px;">Show routes between these 2 segments</wz-button></a></b><br>' +
@@ -99,6 +98,18 @@ function addRouteCheckerTab(tabPane) {
     var routeTest = document.createElement('div');
     routeTest.id = "routeTest";
     tabPane.appendChild(routeTest);
+
+    if (!liveMapOnly) {
+        new IntersectionObserver(entries => {
+            entries.forEach(entry => {
+                if (entry.intersectionRatio > 0) {
+                    fetchRoute();
+                } else {
+                    clearRoute();
+                }
+            });
+        }).observe(tabPane.parentElement);
+    }
 }
 
 function saveOptions() {
@@ -141,17 +152,34 @@ function getCoords(segment) {
     };
 }
 
+function getSelectedSegments() {
+    const selection = wmeSDK.Editing.getSelection();
+    if (selection?.objectType !== 'segment' || selection.ids.length !== 2) {
+        return [];
+    }
+
+    return selection.ids
+        .map(segmentId => wmeSDK.DataModel.Segments.getById({ segmentId }))
+        .filter(Boolean);
+}
+
 function clearRoute() {
     getId('routeTest').innerHTML = "";
-    WMERC_lineLayer_route.destroyFeatures();
-    WMERC_lineLayer_route.setVisibility(false);
-    WMERC_lineLayer_markers.destroyFeatures();
-    WMERC_lineLayer_markers.setVisibility(false);
+    resetRouteLayers(false);
+}
+
+function resetRouteLayers(visibility) {
+    for (const layerName of [ROUTE_LAYER, MARKER_LAYER]) {
+        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName });
+        wmeSDK.Map.setLayerVisibility({ layerName, visibility });
+    }
+    nextMarkerId = 0;
 }
 
 function fetchRoute(reverse) {
     // requires two segments to be selected
-    if (W.selectionManager.getSelectedWMEFeatures().length != 2) {
+    const selected = getSelectedSegments();
+    if (selected.length !== 2) {
         return;
     }
 
@@ -164,7 +192,6 @@ function fetchRoute(reverse) {
 
     var coords1, coords2;
     reverse = (reverse !== false);
-    var selected = W.selectionManager.getSelectedWMEFeatures();
     if (reverse) {
         coords1 = getCoords(selected[0]);
         coords2 = getCoords(selected[1]);
@@ -216,9 +243,8 @@ function fetchRoute(reverse) {
 }
 
 function getLivemap() {
-    var center_lonlat = new OpenLayers.LonLat(W.map.getCenter().lon, W.map.getCenter().lat);
-    center_lonlat.transform(new OpenLayers.Projection("EPSG:900913"), new OpenLayers.Projection("EPSG:4326"));
-    var coords = `?lon=${center_lonlat.lon}&lat=${center_lonlat.lat}`;
+    const { lon, lat } = wmeSDK.Map.getMapCenter();
+    var coords = `?lon=${lon}&lat=${lat}`;
 
     if (route_options & VEHICLE_TAXI) {
         coords += "&rp_vehicleType=TAXI";
@@ -245,33 +271,24 @@ function getRoutingManager() {
 }
 
 function plotRoute(coords, index) {
-    var points = [];
-    for (var i in coords) {
-        if (i > 0) {
-            var point = OpenLayers.Layer.SphericalMercator.forwardMercator(coords[i].x, coords[i].y);
-            points.push(new OpenLayers.Geometry.Point(point.lon, point.lat));
+    const coordinates = coords
+        .filter((point, i) => i === 0 || point.x !== coords[i - 1].x || point.y !== coords[i - 1].y)
+        .map(({ x, y }) => [x, y]);
+    if (coordinates.length < 2) return;
+
+    wmeSDK.Map.addFeatureToLayer({
+        layerName: ROUTE_LAYER,
+        feature: {
+            id: `route_${index}`,
+            type: "Feature",
+            geometry: { type: "LineString", coordinates },
+            properties: { kind: "route", color: routeColors[index], width: 8 - index * 2 }
         }
-    }
-    var newline = new OpenLayers.Geometry.LineString(points);
-
-    var style = {
-        strokeColor: routeColors[index],
-        strokeOpacity: 0.7,
-        strokeWidth: 8 - index * 2
-    };
-    var lineFeature = new OpenLayers.Feature.Vector(newline, {
-        type: "routeArrow"
-    }, style);
-
-    // Display new segment
-    WMERC_lineLayer_route.addFeatures([lineFeature]);
+    });
 }
 
 function showNavigation(nav_json, reverse) {
-    WMERC_lineLayer_route.destroyFeatures();
-    WMERC_lineLayer_route.setVisibility(true);
-    WMERC_lineLayer_markers.destroyFeatures();
-    WMERC_lineLayer_markers.setVisibility(true);
+    resetRouteLayers(true);
 
     // write instructions
     var instructions = getId('routeTest');
@@ -291,11 +308,6 @@ function showNavigation(nav_json, reverse) {
         plotRoute(nav_json.coords, 0);
         nav_coords = nav_json.coords;
     }
-
-    // zoom to show the primary route
-    //var box = geom.getBounds();
-    //box = box.transform(W.map.olMap.displayProjection, W.map.getProjectionObject());
-    //W.map.zoomToExtent(box);
 
     var lon1 = nav_coords[0].x;
     var lat1 = nav_coords[0].y;
@@ -420,6 +432,7 @@ function showInstructions(instructions, nav_json, r) {
     instructions.appendChild(currentItem);
 
     var segments = [];
+    const keepSide = wmeSDK.DataModel.Countries.getTopCountry()?.isLeftHandTraffic ? /keep left/ : /keep right/;
     // iterate over all the steps in the list
     for (var i = 0; i < route.results.length; i++) {
         totalDist += route.results[i].length;
@@ -499,7 +512,6 @@ function showInstructions(instructions, nav_json, r) {
         opcode = opcode.replace(/roundabout u/, 'At the roundabout, make a U-turn');
 
         // convert keep to exit if needed
-        var keepSide = W.model.isLeftHand ? /keep left/ : /keep right/;
         if (opcode.match(keepSide) && i + 1 < route.results.length &&
             isKeepForExit(route.results[i].roadType, route.results[i + 1].roadType)) {
             opcode = opcode.replace(/keep (.*)/, 'exit $1');
@@ -711,15 +723,10 @@ function getLaneArrowIcon(angle) {
     }
 }
 
-function selectSegmentIDs(segments) {
-    var objects = [];
-    for (var i = 0; i < segments.length; i++) {
-        var segment = W.model.segments.getObjectById(segments[i]);
-        if (segment != null) {
-            objects.push(segment);
-        }
-    }
-    W.selectionManager.setSelectedModels(objects);
+function selectSegmentIDs(segmentIds) {
+    const ids = [...new Set(segmentIds.map(Number))]
+        .filter(segmentId => wmeSDK.DataModel.Segments.getById({ segmentId }) !== null);
+    wmeSDK.Editing.setSelection({ selection: { objectType: 'segment', ids } });
     return false;
 }
 
@@ -864,12 +871,8 @@ function isRamp(t) {
     return t === 4 /*RAMP*/ ;
 }
 
-function isRoundabout(id) {
-    var segment = W.model.segments.getObjectById(id);
-    if (segment != null) {
-        return segment.attributes.junctionId !== null;
-    }
-    return false;
+function isRoundabout(segmentId) {
+    return wmeSDK.DataModel.Segments.getById({ segmentId: Number(segmentId) })?.junctionId != null;
 }
 
 function timeFromSecs(seconds) {
@@ -882,85 +885,111 @@ function timeFromSecs(seconds) {
 function addTurnArrowToMap(location, arrow, title) {
     if (arrow === '') return;
 
-    var coords = OpenLayers.Layer.SphericalMercator.forwardMercator(location.x, location.y);
-    var point = new OpenLayers.Geometry.Point(coords.lon, coords.lat);
+    addRoutePoint(MARKER_LAYER, location, {
+        label: arrow === null ? title : `${arrow} ${title}`,
+        color: /0th exit/i.test(title) ? 'red' : routeColors[0]
+    });
 
-    var style = {
-        label: arrow + " " + title,
-        labelXOffset: -6,
-        labelAlign: 'left',
-        labelOutlineColor: 'white',
-        labelOutlineWidth: 5,
-        fontWeight: 'bold',
-        fontColor: routeColors[0]
-    };
-
-    if (title.match(/0th exit/)) {
-        style.fontColor = 'red';
-    }
-
-    var imageFeature = new OpenLayers.Feature.Vector(point, null, style);
-    WMERC_lineLayer_markers.addFeatures([imageFeature]);
-
-    if (arrow === null || arrow === '') {
-        style = {
+    if (arrow === null) {
+        addRoutePoint(ROUTE_LAYER, location, {
+            kind: "dot",
             label: '●',
-            labelAlign: 'center',
-            labelOutlineColor: 'white',
-            labelOutlineWidth: 3,
-            fontWeight: 'bold',
-            fontColor: routeColors[0],
-            fontSize: '20pt'
-        };
-
-        imageFeature = new OpenLayers.Feature.Vector(point, null, style);
-        WMERC_lineLayer_route.addFeatures([imageFeature]);
+            color: routeColors[0],
+            outlineColor: 'white'
+        });
     }
 }
 
 function addMarkerToMap(location, color, title) {
-    var coords = OpenLayers.Layer.SphericalMercator.forwardMercator(location.x, location.y);
-    var point = new OpenLayers.Geometry.Point(coords.lon, coords.lat);
-
-    var style = {
+    addRoutePoint(ROUTE_LAYER, location, {
+        kind: color === 'blue' ? "tollLabel" : "restrictionLabel",
         label: title,
-        labelAlign: 'right',
-        labelOutlineColor: color,
-        labelOutlineWidth: 3,
-        labelXOffset: -16,
-        fontWeight: 'bold',
-        fontColor: 'white',
-        strokeColor: color,
-        strokeWidth: 2,
-        fillColor: 'white'
+        color: 'white',
+        outlineColor: color
+    });
+    addRoutePoint(ROUTE_LAYER, location, {
+        kind: title === 'End' ? "end" : "dot",
+        label: title === 'End' ? '⊘' : '●',
+        color: 'white',
+        outlineColor: color
+    });
+}
+
+function addRoutePoint(layerName, location, properties) {
+    wmeSDK.Map.addFeatureToLayer({
+        layerName,
+        feature: {
+            id: `marker_${nextMarkerId++}`,
+            type: "Feature",
+            geometry: { type: "Point", coordinates: [location.x, location.y] },
+            properties
+        }
+    });
+}
+
+function addRouteLayers() {
+    const labelContext = {
+        getLabel: ({ feature }) => feature?.properties.label,
+        getColor: ({ feature }) => feature?.properties.color
+    };
+    const labelStyle = {
+        graphic: false,
+        label: "${getLabel}",
+        labelAlign: 'cm',
+        fontColor: "${getColor}",
+        fontWeight: 'bold'
+    };
+    const routeMarkerStyle = {
+        ...labelStyle,
+        labelOutlineColor: "${getOutlineColor}",
+        labelOutlineWidth: 3
     };
 
-    if (color == 'blue') {
-        style.labelAlign = 'center';
-        style.labelXOffset = 0;
-        style.labelYOffset = -20;
-    }
+    wmeSDK.Map.addLayer({
+        layerName: ROUTE_LAYER,
+        styleContext: {
+            ...labelContext,
+            getWidth: ({ feature }) => feature?.properties.width,
+            getOutlineColor: ({ feature }) => feature?.properties.outlineColor
+        },
+        styleRules: [
+            {
+                predicate: ({ kind }) => kind === "route",
+                style: { strokeColor: "${getColor}", strokeOpacity: 0.7, strokeWidth: "${getWidth}" }
+            },
+            {
+                predicate: ({ kind }) => kind === "tollLabel",
+                style: { ...routeMarkerStyle, labelYOffset: -20 }
+            },
+            {
+                predicate: ({ kind }) => kind === "restrictionLabel",
+                style: { ...routeMarkerStyle, labelAlign: 'rm', labelXOffset: -16 }
+            },
+            {
+                predicate: ({ kind }) => kind === "dot",
+                style: { ...routeMarkerStyle, fontSize: '20pt' }
+            },
+            {
+                predicate: ({ kind }) => kind === "end",
+                style: routeMarkerStyle
+            }
+        ]
+    });
 
-    var imageFeature = new OpenLayers.Feature.Vector(point, null, style);
-    WMERC_lineLayer_route.addFeatures([imageFeature]);
-
-    style = {
-        labelAlign: 'center',
-        labelOutlineColor: color,
-        labelOutlineWidth: 3,
-        fontWeight: 'bold',
-        fontColor: 'white'
-    };
-
-    if (title != 'End') {
-        style.label = '●';
-        style.fontSize = '20pt';
-    } else {
-        style.label = '⊘';
-    }
-
-    imageFeature = new OpenLayers.Feature.Vector(point, null, style);
-    WMERC_lineLayer_route.addFeatures([imageFeature]);
+    wmeSDK.Map.addLayer({
+        layerName: MARKER_LAYER,
+        styleContext: labelContext,
+        styleRules: [{
+            style: {
+                ...labelStyle,
+                labelAlign: 'lm',
+                labelXOffset: -6,
+                labelOutlineColor: 'white',
+                labelOutlineWidth: 5
+            }
+        }]
+    });
+    resetRouteLayers(false);
 }
 
 /* helper function */
@@ -1004,19 +1033,7 @@ function initialiseRouteChecker() {
         "#routeTest div.routes_footer {text-align: center; margin-bottom: 25px;}\n";
     (document.body || document.head || document.documentElement).appendChild(style);
 
-    // add a new layer for routes
-    WMERC_lineLayer_route = new OpenLayers.Layer.Vector("Route Checker Script", {
-        displayInLayerSwitcher: false,
-        uniqueName: 'route_checker'
-    });
-    W.map.addLayer(WMERC_lineLayer_route);
-
-    // add a new layer for markers
-    WMERC_lineLayer_markers = new OpenLayers.Layer.Vector("Route Checker Script Markers", {
-        displayInLayerSwitcher: false,
-        uniqueName: 'route_checker2'
-    });
-    W.map.addLayer(WMERC_lineLayer_markers);
+    addRouteLayers();
 
     // add tab to userscripts area
     wmeSDK.Sidebar.registerScriptTab().then(async (tab) => {
